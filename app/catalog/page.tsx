@@ -111,17 +111,17 @@ export default function CatalogPage() {
     sizePriceMapJson: '',
   })
   const [savingUniform, setSavingUniform] = useState(false)
+  const [dragId, setDragId] = useState<number | null>(null)
+  const [reordering, setReordering] = useState(false)
 
-  const moveIdInList = (ids: number[], id: number, delta: -1 | 1): number[] => {
-    const idx = ids.indexOf(id)
-    if (idx < 0) return ids
-    const next = idx + delta
-    if (next < 0 || next >= ids.length) return ids
-    const copy = [...ids]
-    const [removed] = copy.splice(idx, 1)
-    copy.splice(next, 0, removed)
-    return copy
-  }
+  /** Search returns a subset of a category — dragging that subset would scramble full-list order. */
+  const canDragReorder = !search.trim() && !reordering
+
+  const isProductInlineEditing = (productId: number) =>
+    editingPrice.hasOwnProperty(productId) ||
+    editingMaxQuantity.hasOwnProperty(productId) ||
+    editingTotalInStock.hasOwnProperty(productId) ||
+    uniformEditingId === productId
 
   const saveOrder = async (orderedIds: number[]) => {
     const res = await fetch('/api/products/reorder', {
@@ -132,6 +132,70 @@ export default function CatalogPage() {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
       throw new Error((err as { error?: string }).error ?? 'Failed to reorder products')
+    }
+  }
+
+  const applyScopedSortOrder = (orderedIds: number[]) => {
+    const orderMap = new Map(orderedIds.map((id, index) => [id, index]))
+    setProducts((prev) =>
+      prev.map((p) => (orderMap.has(p.id) ? { ...p, sortOrder: orderMap.get(p.id)! } : p))
+    )
+  }
+
+  const handleDragStartRow = (e: React.DragEvent, id: number) => {
+    if (!canDragReorder || isProductInlineEditing(id)) {
+      e.preventDefault()
+      return
+    }
+    setDragId(id)
+    e.dataTransfer.setData('text/plain', String(id))
+    e.dataTransfer.effectAllowed = 'move'
+  }
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+  }
+
+  const handleDragEnd = () => {
+    setDragId(null)
+  }
+
+  const handleDropInScope = async (
+    e: React.DragEvent,
+    targetId: number,
+    scopedProducts: Product[]
+  ) => {
+    e.preventDefault()
+    if (!canDragReorder) {
+      setDragId(null)
+      return
+    }
+    const fromId = parseInt(e.dataTransfer.getData('text/plain'), 10)
+    if (!fromId || fromId === targetId) {
+      setDragId(null)
+      return
+    }
+    const fromIdx = scopedProducts.findIndex((p) => p.id === fromId)
+    const toIdx = scopedProducts.findIndex((p) => p.id === targetId)
+    if (fromIdx < 0 || toIdx < 0) {
+      setDragId(null)
+      return
+    }
+    const nextScoped = [...scopedProducts]
+    const [removed] = nextScoped.splice(fromIdx, 1)
+    nextScoped.splice(toIdx, 0, removed)
+    const orderedIds = nextScoped.map((p) => p.id)
+    applyScopedSortOrder(orderedIds)
+    setDragId(null)
+    setReordering(true)
+    try {
+      await saveOrder(orderedIds)
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to reorder products')
+      await fetchProducts()
+    } finally {
+      setReordering(false)
     }
   }
 
@@ -884,13 +948,24 @@ export default function CatalogPage() {
       {loading ? null : storeSupplyProducts.length > 0 && (
         <div className="mb-6">
           <div className="bg-white shadow-lg rounded-lg p-6 border border-gray-200">
-            <h2 className="text-xl font-bold text-[#0066CC] mb-4">
+            <h2 className="text-xl font-bold text-[#0066CC] mb-1">
               Store Supply Order
             </h2>
+            <p className="text-xs text-gray-600 mb-4">
+              {canDragReorder
+                ? 'Drag the handle (⋮⋮) to change the order shown on the Store Supply Order form.'
+                : 'Clear the search box to drag-reorder products in this list.'}
+            </p>
             <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-gray-200">
                 <thead className="bg-[#0066CC]">
                   <tr>
+                    <th className="px-2 py-3 text-center text-xs font-bold text-white uppercase w-12">
+                      Drag
+                    </th>
+                    <th className="px-2 py-3 text-center text-xs font-bold text-white uppercase w-14">
+                      Order
+                    </th>
                     <th className="px-4 py-3 text-left text-xs font-bold text-white uppercase">
                       Product Name
                     </th>
@@ -912,14 +987,35 @@ export default function CatalogPage() {
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-200">
-                  {storeSupplyProducts.map((product) => {
+                  {storeSupplyProducts.map((product, index) => {
                     const isEditing = editingPrice.hasOwnProperty(product.id)
                     const currentPrice = isEditing
                       ? editingPrice[product.id]
                       : product.unitPriceCents / 100
+                    const rowDraggable =
+                      canDragReorder && !isProductInlineEditing(product.id)
 
                     return (
-                      <tr key={product.id} className="hover:bg-blue-50">
+                      <tr
+                        key={product.id}
+                        draggable={rowDraggable}
+                        onDragStart={(e) => handleDragStartRow(e, product.id)}
+                        onDragOver={handleDragOver}
+                        onDrop={(e) => handleDropInScope(e, product.id, storeSupplyProducts)}
+                        onDragEnd={handleDragEnd}
+                        className={`hover:bg-blue-50 ${
+                          dragId === product.id ? 'opacity-60' : ''
+                        } ${rowDraggable ? 'cursor-move' : ''}`}
+                      >
+                        <td
+                          className="px-2 py-3 text-center text-gray-400 select-none text-lg leading-none"
+                          title={rowDraggable ? 'Drag to reorder' : undefined}
+                        >
+                          {rowDraggable ? '⋮⋮' : '—'}
+                        </td>
+                        <td className="px-2 py-3 text-center text-sm font-medium text-gray-700">
+                          {index + 1}
+                        </td>
                         <td className="px-4 py-3 text-sm font-medium text-gray-900">
                           {product.name}
                         </td>
@@ -1063,42 +1159,6 @@ export default function CatalogPage() {
                           <div className="flex items-center justify-center gap-2">
                             <button
                               type="button"
-                              className="px-2 py-1 text-xs font-bold text-[#0066CC] hover:text-[#0052A3]"
-                              title="Move up"
-                              onClick={async () => {
-                                try {
-                                  const ids = storeSupplyProducts.map((p) => p.id)
-                                  const next = moveIdInList(ids, product.id, -1)
-                                  if (next === ids) return
-                                  await saveOrder(next)
-                                  await fetchProducts()
-                                } catch (e) {
-                                  alert(e instanceof Error ? e.message : 'Failed to reorder products')
-                                }
-                              }}
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              className="px-2 py-1 text-xs font-bold text-[#0066CC] hover:text-[#0052A3]"
-                              title="Move down"
-                              onClick={async () => {
-                                try {
-                                  const ids = storeSupplyProducts.map((p) => p.id)
-                                  const next = moveIdInList(ids, product.id, 1)
-                                  if (next === ids) return
-                                  await saveOrder(next)
-                                  await fetchProducts()
-                                } catch (e) {
-                                  alert(e instanceof Error ? e.message : 'Failed to reorder products')
-                                }
-                              }}
-                            >
-                              ↓
-                            </button>
-                            <button
-                              type="button"
                               onClick={() => handleDeleteProduct(product.id)}
                               className="px-2 py-1 text-[#0066CC] hover:text-[#0052A3] text-xs font-bold transition"
                               title="Delete product"
@@ -1127,13 +1187,24 @@ export default function CatalogPage() {
             const isStaffApparelSection = category === 'Staff Apparel'
             return (
             <div key={category} className="bg-white shadow-lg rounded-lg p-6 border border-gray-200">
-              <h2 className="text-xl font-bold text-[#0066CC] mb-4">
+              <h2 className="text-xl font-bold text-[#0066CC] mb-1">
                 {getCategoryCatalogLabel(category)}
               </h2>
+              <p className="text-xs text-gray-600 mb-4">
+                {canDragReorder
+                  ? 'Drag the handle (⋮⋮) to change the order shown on this order form.'
+                  : 'Clear the search box to drag-reorder products in this list.'}
+              </p>
               <div className="overflow-x-auto">
                 <table className="min-w-full divide-y divide-gray-200">
                   <thead className="bg-[#0066CC]">
                     <tr>
+                      <th className="px-2 py-3 text-center text-xs font-bold text-white uppercase w-12">
+                        Drag
+                      </th>
+                      <th className="px-2 py-3 text-center text-xs font-bold text-white uppercase w-14">
+                        Order
+                      </th>
                       <th className="px-4 py-3 text-left text-xs font-bold text-white uppercase">
                         Product Name
                       </th>
@@ -1168,16 +1239,36 @@ export default function CatalogPage() {
                     </tr>
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-200">
-                    {prods.map((product) => {
+                    {prods.map((product, index) => {
                       const isEditing = editingPrice.hasOwnProperty(product.id)
                       const currentPrice = isEditing
                         ? editingPrice[product.id]
                         : product.unitPriceCents / 100
-                      const staffColSpan = isStaffApparelSection ? 9 : 6
+                      const staffColSpan = isStaffApparelSection ? 11 : 8
+                      const rowDraggable =
+                        canDragReorder && !isProductInlineEditing(product.id)
 
                       return (
                         <Fragment key={product.id}>
-                        <tr className="hover:bg-blue-50">
+                        <tr
+                          draggable={rowDraggable}
+                          onDragStart={(e) => handleDragStartRow(e, product.id)}
+                          onDragOver={handleDragOver}
+                          onDrop={(e) => handleDropInScope(e, product.id, prods)}
+                          onDragEnd={handleDragEnd}
+                          className={`hover:bg-blue-50 ${
+                            dragId === product.id ? 'opacity-60' : ''
+                          } ${rowDraggable ? 'cursor-move' : ''}`}
+                        >
+                          <td
+                            className="px-2 py-3 text-center text-gray-400 select-none text-lg leading-none"
+                            title={rowDraggable ? 'Drag to reorder' : undefined}
+                          >
+                            {rowDraggable ? '⋮⋮' : '—'}
+                          </td>
+                          <td className="px-2 py-3 text-center text-sm font-medium text-gray-700">
+                            {index + 1}
+                          </td>
                           <td className="px-4 py-3 text-sm font-medium text-gray-900">
                             {product.name}
                           </td>
@@ -1332,42 +1423,6 @@ export default function CatalogPage() {
                           </td>
                           <td className="px-4 py-3 text-sm text-center">
                             <div className="flex flex-wrap items-center justify-center gap-2">
-                              <button
-                                type="button"
-                                className="px-2 py-1 text-xs font-bold text-[#0066CC] hover:text-[#0052A3]"
-                                title="Move up"
-                                onClick={async () => {
-                                  try {
-                                    const ids = prods.map((p) => p.id)
-                                    const next = moveIdInList(ids, product.id, -1)
-                                    if (next === ids) return
-                                    await saveOrder(next)
-                                    await fetchProducts()
-                                  } catch (e) {
-                                    alert(e instanceof Error ? e.message : 'Failed to reorder products')
-                                  }
-                                }}
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                className="px-2 py-1 text-xs font-bold text-[#0066CC] hover:text-[#0052A3]"
-                                title="Move down"
-                                onClick={async () => {
-                                  try {
-                                    const ids = prods.map((p) => p.id)
-                                    const next = moveIdInList(ids, product.id, 1)
-                                    if (next === ids) return
-                                    await saveOrder(next)
-                                    await fetchProducts()
-                                  } catch (e) {
-                                    alert(e instanceof Error ? e.message : 'Failed to reorder products')
-                                  }
-                                }}
-                              >
-                                ↓
-                              </button>
                               {isStaffApparelSection ? (
                                 <button
                                   type="button"
